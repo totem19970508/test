@@ -1,6 +1,6 @@
 # Senior Washroom Alert System (ESP32 + LD2410C, MicroPython)
 
-## Objective
+## *Objective*
 
 In a senior residence, a fall or fainting in the washroom is a serious risk.
 The person may be unable to call for help, and because washrooms are private,
