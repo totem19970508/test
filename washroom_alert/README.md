@@ -1,13 +1,30 @@
 # Senior Washroom Alert System (ESP32 + LD2410C, MicroPython)
 
-Two radar sensors, one in each washroom, report to one console over **ESP-NOW**,
-the ESP32's built-in radio link. ESP-NOW needs no Wi-Fi router.
-The console sounds a buzzer when someone:
+## Objective
 
-- **stays too long**: inside for more than 20 minutes, or
-- **stops moving**: present but has not moved for 5 minutes, which may mean a fall or fainting.
+In a senior residence, a fall or fainting in the washroom is a serious risk.
+The person may be unable to call for help, and because washrooms are private,
+nobody may notice for a long time.
 
-Both times can be changed in the console's settings.
+This system **watches each washroom without cameras or wearables** and alerts staff when something looks wrong:
+
+- **Stayed too long:** someone has been inside for more than 20 minutes.
+- **Stopped moving:** someone is present but has not moved for 5 minutes, which may mean a fall or fainting.
+
+Goals:
+
+| Goal | How it is met |
+|---|---|
+| Privacy | A 24 GHz radar senses presence and motion only. It records no images or sound. |
+| Nothing to wear or remember | The radar detects the person automatically, even when they are sitting or lying still (it senses breathing). |
+| Works without the building's Wi-Fi | The sensors talk to the console directly over **ESP-NOW**, the ESP32's built-in radio link. |
+| Low cost, simple parts | Three ESP32 boards, two LD2410C radars, LEDs, a buzzer and a button. |
+| Few false alarms | Short radar drop-outs are ignored, and staff can silence an alert they have already seen. |
+| A dead sensor can't go unnoticed | The console shows a sensor as offline if it stops sending messages. |
+
+Both alert times can be changed in the console's settings.
+
+## System overview
 
 ```
  Washroom 1                 Washroom 2
@@ -25,6 +42,129 @@ Both times can be changed in the console's settings.
 
 > **This is a helper, not a certified medical alarm.** Test it in the real washrooms
 > and keep other checks in place. See "Before relying on it" below.
+
+---
+
+## How the program works
+
+The work is split in two. **Sensors only measure and report.
+The console makes every decision**, so all alert times are set in one place.
+
+### Step 1: the radar senses the room (LD2410C)
+
+About 10 times a second, the radar sends the ESP32 a report over its serial line (UART, 256000 baud).
+Each report gives the room's state:
+
+| State | Value | Meaning |
+|---|---|---|
+| EMPTY | 0 | Nobody detected |
+| MOVING | 1 | Someone is moving (walking, standing up, washing hands) |
+| STILL | 2 | Someone is there but only breathing-level motion (sitting, or lying on the floor) |
+| MOVING+STILL | 3 | Both at once |
+
+It also gives the distance and signal strength ("energy", 0–100) of the moving and still targets.
+
+### Step 2: the sensor reads and decodes the reports (`sensor/ld2410c.py`)
+
+- `poll()` collects bytes from the UART and finds complete frames between the
+  start marker `F4 F3 F2 F1` and the end marker `F8 F7 F6 F5`. If data is garbled it skips ahead and resyncs.
+- `parse_report()` turns each frame into values: state, distances and energies.
+- At start-up, `setup_radar()` reads the radar's firmware version and settings, and switches it to basic reports.
+- `alive()` says whether a report arrived in the last 2 seconds. If not, the radar is treated as **faulty**.
+
+### Step 3: the sensor sends a message to the console (`sensor/main.py`)
+
+The sensor sends a short JSON message by **ESP-NOW broadcast**:
+
+- **once every second**, as a heartbeat, and
+- **immediately when the state changes**, for example from EMPTY to MOVING.
+
+```json
+{"sys": "WASH", "room": 1, "seq": 42, "ok": 1, "st": 2, "me": 0, "se": 80, "md": 0, "sd": 150}
+```
+
+| Field | Meaning |
+|---|---|
+| `sys` | System name. The console ignores messages from any other system nearby. |
+| `room` | Which washroom (1 or 2), from `ROOM_ID` |
+| `seq` | Message counter |
+| `ok` | 1 = radar working, 0 = radar not answering |
+| `st` | State (0–3, see the table above) |
+| `me` / `se` | Moving / still energy |
+| `md` / `sd` | Moving / still distance in cm |
+
+Broadcast means the sensors don't need to know the console's address. Because a message goes out every second,
+one lost message doesn't matter. The sensor's on-board LED lights while someone is present.
+
+### Step 4: the console tracks each washroom (`console/alerts.py`)
+
+For each room, the console remembers:
+
+| It remembers | Used for |
+|---|---|
+| When the last message arrived | Spotting an **offline** sensor (nothing for 10 s) |
+| When the current visit started | The **stayed too long** alert |
+| When the person last moved | The **stopped moving** alert |
+| When the room first read empty | Ending a visit only after 10 s of steady "empty" |
+
+Each new message is handled like this:
+
+```
+message arrives
+  ├─ wrong "sys" or unknown room ───────────► ignore
+  ├─ ok = 0 ────────────────────────────────► room shows FAULT
+  ├─ someone present (state 1, 2 or 3)
+  │     ├─ room was empty → new visit: start both timers
+  │     └─ state is MOVING (1 or 3) → reset the "last moved" timer
+  └─ empty (state 0)
+        └─ empty for 10 s in a row → visit over: clear timers and alerts
+```
+
+Then the console decides each room's status, from most to least serious:
+
+```
+no message for 10 s                        → OFFLINE
+radar not answering                        → FAULT
+nobody there                               → EMPTY
+present and not moved for NO_MOTION_MIN    → NO_MOTION  (alert)
+present for longer than LONG_STAY_MIN      → LONG_STAY  (alert)
+otherwise                                  → OCCUPIED
+```
+
+### Step 5: the console alerts staff (`console/main.py`)
+
+The main loop runs about 20 times a second:
+
+1. Wait up to 50 ms for an ESP-NOW message, then pass it to the alert logic.
+2. Check the **button**. A press acknowledges every alert that is active right now.
+3. Work out each room's status and set its **LED**: off, on, fast blink or slow blink.
+4. Sound the **buzzer** (beep-beep) if any alert has not been acknowledged.
+5. Print the status to the serial console whenever it changes, and every 10 s.
+
+**Acknowledge rules**
+
+- A press silences only the alerts that are active at that moment.
+- If an alert is still active `RENOTIFY_MIN` (5 min) later, it sounds again, so it can't be forgotten.
+- A **new** alert, such as "not moving" after "stayed too long", sounds straight away.
+- When the person leaves, the alert and its acknowledgement are both cleared.
+
+### Example: a visit that ends in an alert
+
+| Time | Radar reports | Console shows | Buzzer |
+|---|---|---|---|
+| 0:00 | MOVING (person walks in) | Washroom 1: OCCUPIED, LED on | – |
+| 0:30 | STILL (sits down) | OCCUPIED | – |
+| 2:00 | MOVING (stands up) | OCCUPIED. The "last moved" timer resets | – |
+| 2:10 | STILL (falls and lies still) | OCCUPIED | – |
+| 7:00 | still STILL (5 min since the last movement at 2:00) | **NO_MOTION**, LED fast blink | **beeps** |
+| 7:30 | – (staff press the button) | NO_MOTION | silent |
+| 7:40 | MOVING (staff arrive and help) | OCCUPIED | – |
+| 9:00 | EMPTY for 10 s (everyone leaves) | EMPTY, LED off | – |
+
+### Why the clock can't run out
+
+MicroPython's millisecond counter wraps around after about 12 days. The console keeps its own
+`uptime_ms()` counter that never wraps, so its timers stay correct no matter how long it runs.
 
 ---
 
